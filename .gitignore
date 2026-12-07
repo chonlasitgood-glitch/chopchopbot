@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+debug_frames/
+logs/
+recordings/
+brain_v*.json
+build/
+dist/
+*.spec
+.venv/
+venv/
+.vscode/
+.idea/
