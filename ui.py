@@ -15,7 +15,11 @@ import tkinter as tk
 from tkinter import ttk
 
 from bot import load_config, run_live_bot
-from input_backend import IS_MACOS, check_macos_permissions, set_dpi_aware
+from input_backend import IS_MACOS, IS_WINDOWS, check_macos_permissions, set_dpi_aware
+if IS_WINDOWS:
+    from overlay_win32 import WinGameOverlay
+else:
+    WinGameOverlay = None
 
 FONT_FAMILY = "Helvetica Neue" if IS_MACOS else "Segoe UI"
 
@@ -76,6 +80,7 @@ class ChopBotUI:
             "speed_offset": 0.0,
             "auto_restart": bool(self.config.get("auto_restart", {}).get("enabled", True)),
             "recording": bool(self.config.get("logging", {}).get("enabled", True)),
+            "show_overlay": True,
             "self_learn": True,
             "event_sync": bool(self.config.get("detection", {}).get("event_sync", False)),
             "target_score": 0,
@@ -91,12 +96,20 @@ class ChopBotUI:
 
         self.root = tk.Tk()
         self.root.title("Roblox Chop Bot v8.4")
-        self.root.geometry("350x630+24+60" if IS_MACOS else "340x610+24+60")
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#0f1117")
 
         self._build_widgets()
+        self.root.update_idletasks()
+        win_w = 350 if IS_MACOS else max(350, self.root.winfo_reqwidth() + 8)
+        win_h = max(630 if IS_MACOS else 640, self.root.winfo_reqheight() + 8)
+        self.root.geometry(f"{win_w}x{win_h}+24+60")
+        self.overlay = (
+            WinGameOverlay(self.root, self.config, self.shared_state)
+            if (IS_WINDOWS and WinGameOverlay is not None)
+            else None
+        )
 
         self.bot_thread = threading.Thread(
             target=run_live_bot,
@@ -392,6 +405,22 @@ class ChopBotUI:
             font=(FONT_FAMILY, 9),
         ).pack(side="right")
 
+        ov_row = tk.Frame(self.root, bg=bg)
+        ov_row.pack(fill="x", padx=16, pady=(0, 8))
+        self.overlay_var = tk.BooleanVar(value=self.shared_state["show_overlay"])
+        tk.Checkbutton(
+            ov_row,
+            text="👁 แสดง Overlay ทับหน้าเกม (คลิกทะลุได้)",
+            variable=self.overlay_var,
+            command=self._on_overlay_toggle,
+            bg=bg,
+            fg="#38bdf8",
+            selectcolor=card,
+            activebackground=bg,
+            activeforeground="#38bdf8",
+            font=(FONT_FAMILY, 9, "bold"),
+        ).pack(side="left")
+
         brain_card = tk.Frame(
             self.root, bg="#131826", highlightbackground="#2e3a59", highlightthickness=1, padx=10, pady=7
         )
@@ -585,12 +614,19 @@ class ChopBotUI:
     def _on_topmost_toggle(self) -> None:
         self.root.attributes("-topmost", bool(self.topmost_var.get()))
 
+    def _on_overlay_toggle(self) -> None:
+        self.shared_state["show_overlay"] = bool(self.overlay_var.get())
+        if self.overlay is not None:
+            self.overlay.refresh()
+
     def _on_quit(self) -> None:
         fn = self.shared_state.get("_stop_fn")
         if fn:
             fn()
         else:
             self.shared_state["running"] = False
+        if self.overlay is not None:
+            self.overlay.close()
         self.root.destroy()
 
     def _schedule_refresh(self) -> None:
@@ -649,7 +685,10 @@ class ChopBotUI:
                 act = act[:45] + "..."
             self.brain_act_lbl.config(text=f"เทรน {bs.get('rounds_trained', 0)} รอบ | {act}")
 
-        self.root.after(100, self._schedule_refresh)
+        if self.overlay is not None:
+            self.overlay.refresh()
+
+        self.root.after(60, self._schedule_refresh)
 
     def run(self) -> None:
         self.root.mainloop()

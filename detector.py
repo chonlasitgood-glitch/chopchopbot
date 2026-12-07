@@ -187,46 +187,161 @@ def get_seg6_branch(det: BranchDetection, min_diff: float = 0.08) -> Optional[st
     )
 
 
-def detect_play_again(frame_bgr: np.ndarray, config: dict) -> bool:
-    """Detect the Game Over popup by checking both the green Play Again button
-    and the red Close button simultaneously (zero false positives in gameplay).
+def _find_largest_color_box(
+    mask: np.ndarray,
+    min_w: int,
+    min_h: int,
+    min_fill: float = 0.35,
+) -> Optional[Tuple[int, int, int, int, float, float]]:
+    """Find the largest connected component in a binary mask meeting size/fill criteria.
+
+    Returns (x, y, w, h, cx, cy) in mask-local pixel coords, or None.
+    """
+    num_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8), connectivity=8
+    )
+    best = None
+    best_area = 0
+    for idx in range(1, num_labels):
+        bx = int(stats[idx, cv2.CC_STAT_LEFT])
+        by = int(stats[idx, cv2.CC_STAT_TOP])
+        bw = int(stats[idx, cv2.CC_STAT_WIDTH])
+        bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if bw < min_w or bh < min_h:
+            continue
+        fill = area / float(max(1, bw * bh))
+        if fill < min_fill:
+            continue
+        if area > best_area:
+            best_area = area
+            best = (bx, by, bw, bh, float(centroids[idx][0]), float(centroids[idx][1]))
+    return best
+
+
+def find_play_again_click(
+    frame_bgr: np.ndarray, config: dict
+) -> Optional[Tuple[float, float]]:
+    """Detect the Game Over popup and return normalized (cx, cy) of the green Play Again button.
+
+    Works on ANY aspect ratio (16:9, 16:10, 21:9, Windowed):
+    1. Fast check using configured ROIs (with resilient header-half check).
+    2. Dynamic fallback that locates the paired green Play Again (left) + red Close (right)
+       buttons and the red Game Over header above them, returning the true button center.
     """
     ar = config.get("auto_restart")
     if not ar or not ar.get("enabled", False):
-        return False
+        return None
 
     h, w = frame_bgr.shape[:2]
+    if h < 40 or w < 40:
+        return None
+
+    # ── Path A: Configured ROIs ─────────────────────────────────────────
     px1, py1, px2, py2 = norm_to_px(ar["play_again_roi"], w, h)
     cx1, cy1, cx2, cy2 = norm_to_px(ar["close_roi"], w, h)
 
     play_crop = frame_bgr[py1:py2, px1:px2].astype(np.int16)
     close_crop = frame_bgr[cy1:cy2, cx1:cx2].astype(np.int16)
 
-    # BGR channels: bright green on Play Again (R~70, G~195, B~60)
-    pb, pg, pr = play_crop[:, :, 0], play_crop[:, :, 1], play_crop[:, :, 2]
-    green_ratio = float(np.mean((pg > 140) & ((pg - pr) > 60) & ((pg - pb) > 60)))
+    if play_crop.size > 0 and close_crop.size > 0:
+        pb, pg, pr = play_crop[:, :, 0], play_crop[:, :, 1], play_crop[:, :, 2]
+        green_mask = (pg > 130) & ((pg - pr) > 50) & ((pg - pb) > 50)
+        green_ratio = float(np.mean(green_mask))
 
-    # BGR channels: bright red on Close (R~230, G~55, B~60)
-    cb, cg, cr = close_crop[:, :, 0], close_crop[:, :, 1], close_crop[:, :, 2]
-    red_ratio = float(np.mean((cr > 170) & ((cr - cg) > 90) & ((cr - cb) > 90)))
+        cb, cg, cr = close_crop[:, :, 0], close_crop[:, :, 1], close_crop[:, :, 2]
+        red_ratio = float(np.mean((cr > 160) & ((cr - cg) > 80) & ((cr - cb) > 80)))
 
-    if green_ratio < 0.28 or red_ratio < 0.28:
-        return False
+        if green_ratio >= 0.18 and red_ratio >= 0.18:
+            header_ok = True
+            if "header_roi" in ar:
+                hx1, hy1, hx2, hy2 = norm_to_px(ar["header_roi"], w, h)
+                hdr_crop = frame_bgr[hy1:hy2, hx1:hx2].astype(np.int16)
+                hw = hdr_crop.shape[1]
+                mid = max(1, hw // 2)
+                for half in (hdr_crop[:, :mid], hdr_crop[:, mid:]):
+                    if half.size == 0:
+                        header_ok = False
+                        break
+                    eb, eg, er = half[:, :, 0], half[:, :, 1], half[:, :, 2]
+                    half_red = float(np.mean((er > 155) & ((er - eg) > 75) & ((er - eb) > 75)))
+                    if half_red < 0.18:
+                        header_ok = False
+                        break
+            if header_ok:
+                ys, xs = np.where(green_mask)
+                if len(xs) > 0:
+                    gx = (px1 + float(np.mean(xs))) / float(w)
+                    gy = (py1 + float(np.mean(ys))) / float(h)
+                    return (gx, gy)
+                return ((px1 + px2) / (2.0 * w), (py1 + py2) / (2.0 * h))
 
-    # Red header banner ("Branch!" / "Time's up!") spans BOTH outer sides of the trunk.
-    # Checking left & right edges separately prevents Redwood trunks/branches from false-triggering.
-    if "header_roi" in ar:
-        hx1, hy1, hx2, hy2 = norm_to_px(ar["header_roi"], w, h)
-        hdr_crop = frame_bgr[hy1:hy2, hx1:hx2].astype(np.int16)
-        hw = hdr_crop.shape[1]
-        edge_w = max(1, hw // 4)
-        for edge in (hdr_crop[:, :edge_w], hdr_crop[:, hw - edge_w:]):
-            eb, eg, er = edge[:, :, 0], edge[:, :, 1], edge[:, :, 2]
-            edge_red = float(np.mean((er > 160) & ((er - eg) > 80) & ((er - eb) > 80)))
-            if edge_red < 0.45:
-                return False
+    # ── Path B: Dynamic Resolution-Agnostic Popup Finder ────────────────
+    # Scan the lower half for paired Green (Play Again, left) + Red (Close, right) buttons
+    by1, by2 = int(h * 0.45), int(h * 0.92)
+    bx1, bx2 = int(w * 0.08), int(w * 0.92)
+    band = frame_bgr[by1:by2, bx1:bx2].astype(np.int16)
+    if band.size == 0:
+        return None
 
-    return True
+    bb, bg, br = band[:, :, 0], band[:, :, 1], band[:, :, 2]
+    g_mask = (bg > 130) & ((bg - br) > 50) & ((bg - bb) > 50)
+    r_mask = (br > 160) & ((br - bg) > 80) & ((br - bb) > 80)
+
+    min_btn_w = max(24, int(w * 0.08))
+    min_btn_h = max(12, int(h * 0.03))
+
+    bw_half = band.shape[1] // 2
+    g_box = _find_largest_color_box(g_mask[:, :bw_half], min_btn_w, min_btn_h, min_fill=0.38)
+    if g_box is None:
+        return None
+    r_box = _find_largest_color_box(r_mask[:, bw_half:], min_btn_w, min_btn_h, min_fill=0.38)
+    if r_box is None:
+        return None
+
+    gx, gy, gw, gh, gcx, gcy = g_box
+    rx, ry, rw, rh, rcx, rcy = r_box
+    rcx += bw_half
+    rx += bw_half
+
+    # Buttons must sit on the same horizontal row (vertical centers within 6% of frame height)
+    if abs(gcy - rcy) > max(12.0, h * 0.06):
+        return None
+    # Similar button heights (within 2x)
+    if max(gh, rh) > 2.2 * min(gh, rh):
+        return None
+
+    # Confirm red header banner above the buttons (zero false positives in gameplay)
+    mid_x = int(bx1 + (gcx + rcx) / 2.0)
+    span_half = max(30, int(abs(rcx - gcx) * 0.75))
+    hy1 = max(0, int(by1 + gy - h * 0.65))
+    hy2 = max(hy1 + 4, int(by1 + gy - h * 0.12))
+    hx1 = max(0, mid_x - span_half)
+    hx2 = min(w, mid_x + span_half)
+    hdr = frame_bgr[hy1:hy2, hx1:hx2].astype(np.int16)
+    if hdr.size == 0:
+        return None
+    hb, hg, hr = hdr[:, :, 0], hdr[:, :, 1], hdr[:, :, 2]
+    h_red = (hr > 155) & ((hr - hg) > 75) & ((hr - hb) > 75)
+    # Require a wide red row spanning both left and right halves of the modal
+    h_mid = h_red.shape[1] // 2
+    if h_mid < 2:
+        return None
+    left_row_max = float(np.max(np.mean(h_red[:, :h_mid], axis=1)))
+    right_row_max = float(np.max(np.mean(h_red[:, h_mid:], axis=1)))
+    if left_row_max < 0.30 or right_row_max < 0.30:
+        return None
+
+    abs_cx = (bx1 + gcx) / float(w)
+    abs_cy = (by1 + gcy) / float(h)
+    return (abs_cx, abs_cy)
+
+
+def detect_play_again(frame_bgr: np.ndarray, config: dict) -> bool:
+    """Detect the Game Over popup by checking both the green Play Again button
+    and the red Close button simultaneously (zero false positives in gameplay).
+    """
+    return find_play_again_click(frame_bgr, config) is not None
 
 
 def choose_safe_side(

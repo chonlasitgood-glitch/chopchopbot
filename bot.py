@@ -27,6 +27,7 @@ from detector import (
     detect_branches,
     detect_play_again,
     draw_debug_overlay,
+    find_play_again_click,
     get_seg5_branch,
     get_seg6_branch,
     get_side,
@@ -307,10 +308,10 @@ def run_live_bot(
                 for rk in ("play_again_roi", "close_roi", "header_roi"):
                     if rk in config["auto_restart"]:
                         all_boxes.append(config["auto_restart"][rk])
-            min_nx = max(0.0, min(b[0] for b in all_boxes) - 0.025)
-            min_ny = max(0.0, min(b[1] for b in all_boxes) - 0.025)
-            max_nx = min(1.0, max(b[2] for b in all_boxes) + 0.025)
-            max_ny = min(1.0, max(b[3] for b in all_boxes) + 0.025)
+            min_nx = max(0.0, min(min(b[0] for b in all_boxes) - 0.025, 0.22))
+            min_ny = max(0.0, min(min(b[1] for b in all_boxes) - 0.025, 0.14))
+            max_nx = min(1.0, max(max(b[2] for b in all_boxes) + 0.025, 0.78))
+            max_ny = min(1.0, max(max(b[3] for b in all_boxes) + 0.025, 0.80))
             crop_x1 = int(mon_w * min_nx)
             crop_y1 = int(mon_h * min_ny)
             crop_x2 = max(crop_x1 + 10, int(mon_w * max_nx))
@@ -415,12 +416,19 @@ def run_live_bot(
             frame_bgr = np.array(raw)[:, :, :3]
 
             # Auto-click "Play Again" if the Game Over popup appears while active
-            if state["active"] and state.get("auto_restart", True) and detect_play_again(frame_bgr, work_config):
+            play_click_rel = (
+                find_play_again_click(frame_bgr, work_config)
+                if (state["active"] and state.get("auto_restart", True))
+                else None
+            )
+            if play_click_rel is not None:
                 # Confirm on a 2nd frame (~80ms later) so flying red logs never false-trigger
                 time.sleep(0.08)
                 confirm_frame = np.array(sct.grab(grab_region))[:, :, :3]
-                if not detect_play_again(confirm_frame, work_config):
+                confirm_click_rel = find_play_again_click(confirm_frame, work_config)
+                if confirm_click_rel is None:
                     continue
+                play_click_rel = confirm_click_rel
                 state["status_text"] = "PLAY AGAIN..."
                 full_go_frame = None
                 if recorder.enabled and recorder.save_full_screen:
@@ -461,8 +469,8 @@ def run_live_bot(
                         )
                         state["brain_stats"] = learner.get_ui_summary()
                 ar = config["auto_restart"]
-                cx = region["left"] + int(round(mon_w * float(ar["click_pos"][0])))
-                cy = region["top"] + int(round(mon_h * float(ar["click_pos"][1])))
+                cx = grab_region["left"] + int(round(grab_region["width"] * play_click_rel[0]))
+                cy = grab_region["top"] + int(round(grab_region["height"] * play_click_rel[1]))
                 pre_wait = random.uniform(
                     float(ar.get("click_delay_min_sec", 1.2)),
                     float(ar.get("click_delay_max_sec", 2.4)),
@@ -484,8 +492,16 @@ def run_live_bot(
                     if not is_roblox_focused():
                         time.sleep(0.2)
                         continue
+                    # Re-check button position before clicking (handles window movement/resize)
+                    live_chk = np.array(sct.grab(grab_region))[:, :, :3]
+                    live_rel = find_play_again_click(live_chk, work_config)
+                    if live_rel is None:
+                        popup_closed = True
+                        break
+                    cx = grab_region["left"] + int(round(grab_region["width"] * live_rel[0]))
+                    cy = grab_region["top"] + int(round(grab_region["height"] * live_rel[1]))
                     # Slight human-like random offset on Play Again click
-                    click_at(cx + random.randint(-14, 14), cy + random.randint(-6, 6))
+                    click_at(cx + random.randint(-12, 12), cy + random.randint(-5, 5))
                     # Wait up to 0.75s checking if the popup disappears
                     wait_until = time.perf_counter() + 0.75
                     while state["running"] and state["active"] and time.perf_counter() < wait_until:
