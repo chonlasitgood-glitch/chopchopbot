@@ -1,0 +1,17 @@
+{
+  "auto_click": true,
+  "cps": 100.0,
+  "target_x": 966.0,
+  "target_y": 539.0,
+  "follow_cursor": false,
+  "right_click": false,
+  "jitter": false,
+  "auto_farm": false,
+  "walk_sec": 4.0,
+  "jump_count": 6,
+  "jump_interval_sec": 1.4,
+  "base_wait_sec": 1.5,
+  "base_x": 960.0,
+  "base_y": 918.0,
+  "show_box": true
+}

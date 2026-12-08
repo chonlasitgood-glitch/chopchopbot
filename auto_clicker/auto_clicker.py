@@ -13,9 +13,17 @@ Features:
 """
 
 import random
+import sys
 import threading
 import time
 from typing import Optional
+
+if sys.platform == "win32":
+    from auto_clicker_win32 import WinAutoClickerApp
+
+    if __name__ == "__main__":
+        WinAutoClickerApp().run()
+    raise SystemExit(0)
 
 import AppKit
 import Foundation
